@@ -107,16 +107,36 @@ def day_row(date: str, stats=None, sleep=None, hrv=None, readiness=None, trainin
         "training": training_row(training_status)})
 
 
+def pace100(mps) -> str | None:
+    """m/s -> 'm:ss' per 100 m (swimming)."""
+    if not isinstance(mps, (int, float)) or mps <= 0.1:
+        return None
+    s = round(100 / mps)
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _start(v):
+    """'2026-12-21T18:32:17.0' and '2026-12-21 18:32:17' -> the latter."""
+    return str(v).replace("T", " ").split(".")[0] if v else None
+
+
 def activity_row(a: dict) -> dict:
     t = _dig(a, "activityType", "typeKey") or ""
     speed = a.get("averageSpeed")
     foot = any(x in t for x in ("run", "walk", "hik", "trail"))
+    swim = "swim" in t
+    pool = a.get("poolLength")
     return _clean({
-        "id": a.get("activityId"), "name": a.get("activityName"), "start": a.get("startTimeLocal"), "type": t,
-        "distance_km": _r(a.get("distance"), 2, 1000), "duration_min": _r(a.get("duration"), 1, 60),
+        "id": a.get("activityId"), "name": a.get("activityName"), "start": _start(a.get("startTimeLocal")), "type": t,
+        "distance_km": None if swim else _r(a.get("distance"), 2, 1000), "distance_m": _r(a.get("distance"), 0) if swim else None,
+        "duration_min": _r(a.get("duration"), 1, 60),
         "moving_min": _r(a.get("movingDuration"), 1, 60), "elev_gain_m": _r(a.get("elevationGain"), 0),
         "elev_loss_m": _r(a.get("elevationLoss"), 0), "avg_hr": _r(a.get("averageHR"), 0), "max_hr": _r(a.get("maxHR"), 0),
-        "avg_pace_per_km": pace(speed) if foot else None, "avg_speed_kmh": None if foot else _r(speed, 1, 1 / 3.6),
+        "avg_pace_per_km": pace(speed) if foot else None, "avg_pace_per_100m": pace100(speed) if swim else None,
+        "avg_speed_kmh": None if foot or swim else _r(speed, 1, 1 / 3.6),
+        "pool_length_m": _r(pool, 2) if swim else None, "lengths": a.get("numberOfActiveLengths") if swim else None,
+        "strokes": _r(a.get("totalNumberOfStrokes") or a.get("strokes"), 0) if swim else None,
+        "avg_swolf": _r(a.get("averageSwolf"), 0) if swim else None,
         "calories": _r(a.get("calories"), 0), "aerobic_te": _r(a.get("aerobicTrainingEffect")),
         "anaerobic_te": _r(a.get("anaerobicTrainingEffect")), "training_load": _r(a.get("activityTrainingLoad"), 0),
         "avg_power": _r(a.get("avgPower"), 0), "norm_power": _r(a.get("normPower"), 0),
@@ -124,11 +144,22 @@ def activity_row(a: dict) -> dict:
         "vo2max": a.get("vO2MaxValue"), "location": a.get("locationName"), "description": a.get("description")})
 
 
-def lap_rows(splits) -> list[dict]:
+def lap_rows(splits, swim: bool = False) -> list[dict]:
     out = []
     for i, lap in enumerate(_dig(splits, "lapDTOs") or [], 1):
+        dist = lap.get("distance")
+        if swim:
+            rest = not lap.get("numberOfActiveLengths")
+            out.append(_clean({
+                "lap": i, "rest": True if rest else None, "distance_m": None if rest else _r(dist, 0),
+                "duration_s": _r(lap.get("duration"), 0), "pace_per_100m": None if rest else pace100(lap.get("averageSpeed")),
+                "lengths": lap.get("numberOfActiveLengths") or None, "stroke": None if rest else lap.get("swimStroke"),
+                "strokes": None if rest else _r(lap.get("totalNumberOfStrokes"), 0),
+                "swolf": None if rest else _r(lap.get("averageSWOLF"), 0),
+                "avg_hr": _r(lap.get("averageHR"), 0), "max_hr": _r(lap.get("maxHR"), 0)}))
+            continue
         out.append(_clean({
-            "lap": i, "distance_km": _r(lap.get("distance"), 2, 1000), "duration_min": _r(lap.get("duration"), 2, 60),
+            "lap": i, "distance_km": _r(dist, 2, 1000), "duration_min": _r(lap.get("duration"), 2, 60),
             "pace_per_km": pace(lap.get("averageSpeed")), "avg_hr": _r(lap.get("averageHR"), 0), "max_hr": _r(lap.get("maxHR"), 0),
             "elev_gain_m": _r(lap.get("elevationGain"), 0), "elev_loss_m": _r(lap.get("elevationLoss"), 0),
             "avg_power": _r(lap.get("averagePower"), 0), "avg_cadence": _r(lap.get("averageRunCadence"), 0),

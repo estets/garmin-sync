@@ -101,3 +101,19 @@ async def test_summaries(client, store, fake):
     assert a["avg_pace_per_km"] == "5:00" and a["distance_km"] == 10.0 and "avg_speed_kmh" not in a
     st = S.stream(fake.get_activity_details(1, 10, 0), ["directHeartRate", "sumDuration"])
     assert st["columns"] == ["sumDuration", "directHeartRate"] and st["rows"] == [[0.0, 120.0], [10.0, 130.0]]
+
+
+def test_swim_rows():
+    """Shapes taken from a real pool swim (25 yd pool): metres and pace per 100 m, rests marked, no per-km pace."""
+    a = S.activity_row({"activityId": 1, "activityType": {"typeKey": "lap_swimming"}, "distance": 731.52, "duration": 1254.0,
+                        "averageSpeed": 0.727, "poolLength": 22.86, "numberOfActiveLengths": 32,
+                        "startTimeLocal": "2026-12-21T18:32:17.0"})
+    assert a["distance_m"] == 732 and a["avg_pace_per_100m"] == "2:18" and a["lengths"] == 32 and a["pool_length_m"] == 22.86
+    assert a["start"] == "2026-12-21 18:32:17" and not {"distance_km", "avg_speed_kmh", "avg_pace_per_km"} & set(a)
+    laps = S.lap_rows({"lapDTOs": [
+        {"distance": 91.44, "duration": 106.539, "averageSpeed": 0.858, "numberOfActiveLengths": 4, "averageSWOLF": 37.0,
+         "swimStroke": "FREESTYLE", "totalNumberOfStrokes": 42, "averageHR": 148.0},
+        {"distance": 0.0, "duration": 29.4, "averageSpeed": 0.0, "numberOfActiveLengths": 0, "averageHR": 157.0}]}, swim=True)
+    assert laps[0] == {"lap": 1, "distance_m": 91, "duration_s": 107, "pace_per_100m": "1:57", "lengths": 4,
+                       "stroke": "FREESTYLE", "strokes": 42, "swolf": 37, "avg_hr": 148}
+    assert laps[1] == {"lap": 2, "rest": True, "duration_s": 29, "avg_hr": 157}

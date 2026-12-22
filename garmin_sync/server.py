@@ -138,7 +138,8 @@ class Service:
         flat["averageRunningCadenceInStepsPerMinute"] = flat.get("averageRunCadence")
         out = {"ok": True, "activity": S.activity_row(flat)}
         if laps:
-            out["laps"] = S.lap_rows(await self._cached("activity_splits", aid, "get_activity_splits", aid, refresh=refresh))
+            splits = await self._cached("activity_splits", aid, "get_activity_splits", aid, refresh=refresh)
+            out["laps"] = S.lap_rows(splits, swim="swim" in out["activity"].get("type", ""))
             try:
                 zones = await self._cached("activity_hr_zones", aid, "get_activity_hr_in_timezones", aid, refresh=refresh)
                 out["hr_zones_min"] = {f"z{z.get('zoneNumber')}": round((z.get("secsInZone") or 0) / 60, 1)
@@ -254,14 +255,16 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
 
     async def activities(start: str = "-13", end: str = "today", type: str = "", limit: int = 50) -> str:
         """Recorded activities in a date range, newest first: id, name, start, type, distance, duration, elevation, HR,
-        pace or speed, calories, training effect, training load, power, cadence. type is Garmin's activity type key
+        pace or speed, calories, training effect, training load, power, cadence (swims: metres, pace per 100 m, lengths,
+        strokes). type is Garmin's activity type key
         (running, trail_running, cycling, hiking, lap_swimming, strength_training, ...). `source` says whether the list
         came from Garmin or, when Garmin could not be reached, from the local cache."""
         return await _safe(svc.activities(start, end, type, limit), 60)
 
     async def activity(activity_id: int, laps: bool = True, refresh: bool = False) -> str:
-        """One activity: its summary, and with laps=true every lap (distance, time, pace, HR, elevation, power, cadence)
-        plus minutes in each heart-rate zone."""
+        """One activity: its summary, and with laps=true every lap (distance, time, pace, HR, elevation, power, cadence;
+        for swims each interval and rest with metres, pace per 100 m, lengths, stroke, strokes, SWOLF) plus minutes
+        in each heart-rate zone."""
         return await _safe(svc.activity(activity_id, laps, refresh), 60)
 
     async def activity_stream(activity_id: int, metrics: list[str] | None = None, max_points: int = 300) -> str:

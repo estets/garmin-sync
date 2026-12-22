@@ -204,7 +204,7 @@ def describe(w: dict) -> dict:
         return out
     steps = [fmt(s) for seg in w.get("workoutSegments") or [] for s in seg.get("workoutSteps") or []]
     out = {"id": w.get("workoutId"), "name": w.get("workoutName"), "sport": (w.get("sportType") or {}).get("sportTypeKey"),
-           "est_min": round((w.get("estimatedDurationInSecs") or 0) / 60, 1), "description": w.get("description"),
+           "est_min": round((w.get("estimatedDurationInSecs") or 0) / 60, 1) or None, "description": w.get("description"),
            "updated": w.get("updateDate") or w.get("updatedDate")}
     if steps:
         out["steps"] = steps
