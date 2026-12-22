@@ -125,7 +125,10 @@ def activity_row(a: dict) -> dict:
     speed = a.get("averageSpeed")
     foot = any(x in t for x in ("run", "walk", "hik", "trail"))
     swim = "swim" in t
-    pool = a.get("poolLength")
+    pool = a.get("poolLength")                                   # in the pool's own unit; factor = centimetres per unit
+    factor = _dig(a, "unitOfPoolLength", "factor")
+    if isinstance(pool, (int, float)) and isinstance(factor, (int, float)) and factor > 0:
+        pool = pool * factor / 100
     return _clean({
         "id": a.get("activityId"), "name": a.get("activityName"), "start": _start(a.get("startTimeLocal")), "type": t,
         "distance_km": None if swim else _r(a.get("distance"), 2, 1000), "distance_m": _r(a.get("distance"), 0) if swim else None,
@@ -154,8 +157,8 @@ def lap_rows(splits, swim: bool = False) -> list[dict]:
                 "lap": i, "rest": True if rest else None, "distance_m": None if rest else _r(dist, 0),
                 "duration_s": _r(lap.get("duration"), 0), "pace_per_100m": None if rest else pace100(lap.get("averageSpeed")),
                 "lengths": lap.get("numberOfActiveLengths") or None, "stroke": None if rest else lap.get("swimStroke"),
-                "strokes": None if rest else _r(lap.get("totalNumberOfStrokes"), 0),
-                "swolf": None if rest else _r(lap.get("averageSWOLF"), 0),
+                "strokes": None if rest else _r(lap.get("totalNumberOfStrokes"), 0) or None,       # drills record none
+                "swolf": None if rest else _r(lap.get("averageSWOLF"), 0) or None,
                 "avg_hr": _r(lap.get("averageHR"), 0), "max_hr": _r(lap.get("maxHR"), 0)}))
             continue
         out.append(_clean({

@@ -106,7 +106,8 @@ async def test_summaries(client, store, fake):
 def test_swim_rows():
     """Shapes taken from a real pool swim (25 yd pool): metres and pace per 100 m, rests marked, no per-km pace."""
     a = S.activity_row({"activityId": 1, "activityType": {"typeKey": "lap_swimming"}, "distance": 731.52, "duration": 1254.0,
-                        "averageSpeed": 0.727, "poolLength": 22.86, "numberOfActiveLengths": 32,
+                        "averageSpeed": 0.727, "poolLength": 25.0000007, "unitOfPoolLength": {"unitKey": "yard", "factor": 91.44},
+                        "numberOfActiveLengths": 32,
                         "startTimeLocal": "2026-12-21T18:32:17.0"})
     assert a["distance_m"] == 732 and a["avg_pace_per_100m"] == "2:18" and a["lengths"] == 32 and a["pool_length_m"] == 22.86
     assert a["start"] == "2026-12-21 18:32:17" and not {"distance_km", "avg_speed_kmh", "avg_pace_per_km"} & set(a)
