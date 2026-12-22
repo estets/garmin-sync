@@ -1,0 +1,438 @@
+"""garmin-sync: one Streamable-HTTP MCP server between Claude and Garmin Connect. See README.md."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import time
+from datetime import timedelta
+
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from starlette.applications import Starlette
+from starlette.routing import Route
+
+from . import summarize as S
+from . import workouts as W
+from .config import Settings, settings
+from .garmin import GarminClient, GarminError
+from .oauth import OAuth
+from .store import Store
+from .sync import Sync
+
+log = logging.getLogger("garmin_sync")
+
+INSTRUCTIONS = """Garmin Connect for one athlete (a fenix watch): read health, recovery and training data, and write
+structured workouts back to the watch. Dates are YYYY-MM-DD in the athlete's time zone; 'today', 'yesterday', '-7'
+(days ago) and '+3' (days ahead) also work.
+- Start with daily() for the overview (steps, sleep, HRV, Body Battery, readiness, training load), activities() for
+  workouts done, then activity()/activity_stream() for one session. sleep() and readiness() give one day in detail.
+- Anything else Garmin knows (race predictions, endurance score, body composition, gear, ...) is reachable through
+  garmin_get(method, args), which calls any read-only get_* method of python-garminconnect.
+- To put a session on the watch: workout_create(name, sport, steps, date=...) creates it and schedules it on that day;
+  it reaches the watch at its next sync with Garmin Connect. workout_push sends one to the watch right away instead.
+- Every result is compact JSON; on failure {ok:false,error}. If the error says Garmin is not connected, the owner has
+  to run `garmin-sync login` on the server."""
+
+RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
+RW = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+DEL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+MAX_DAYS = 62
+
+
+def dumps(obj) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+async def _safe(coro, limit: float = 170) -> str:
+    """Hard timeout + no stack traces to the client: errors come back as {ok:false,error}."""
+    try:
+        return dumps(await asyncio.wait_for(coro, limit))
+    except TimeoutError:
+        return dumps({"ok": False, "error": f"timed out after {limit:.0f}s (Garmin is slow; data fetched so far is cached, try again)"})
+    except (GarminError, ValueError, KeyError, TypeError) as e:
+        return dumps({"ok": False, "error": str(e).strip('"')})
+    except Exception as e:
+        log.exception("tool error")
+        return dumps({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+def _trim(obj, max_chars: int):
+    text = dumps(obj)
+    if len(text) <= max_chars:
+        return obj
+    return {"truncated": True, "chars": len(text), "hint": "narrow the request or raise max_chars", "head": text[:max_chars]}
+
+
+class Service:
+    def __init__(self, client: GarminClient, store: Store, sync: Sync):
+        self.g, self.store, self.sync = client, store, sync
+
+    async def status(self) -> dict:
+        out = {"ok": True, "garmin": "connected", "cache": self.store.counts(),
+               "last_sync_min_ago": round((time.time() - self.sync.last_ok) / 60, 1) if self.sync.last_ok else None,
+               "last_sync_error": self.sync.last_error or None}
+        try:
+            devs = await self.g.call("get_devices")
+            out["devices"] = [{k: d.get(k) for k in ("deviceId", "productDisplayName", "displayName", "softwareVersionString")
+                               if d.get(k) is not None} for d in devs or [] if isinstance(d, dict)]
+            out["today"] = (await self.sync.today()).isoformat()
+            out["time_zone"] = str(await self.sync.tz())
+        except GarminError as e:
+            out["garmin"] = str(e)
+        return out
+
+    async def _range(self, start: str, end: str) -> list:
+        a, b = await self.sync.resolve(start), await self.sync.resolve(end)
+        if b < a:
+            a, b = b, a
+        if (b - a).days >= MAX_DAYS:
+            raise ValueError(f"at most {MAX_DAYS} days per call")
+        return [a + timedelta(days=i) for i in range((b - a).days + 1)]
+
+    async def daily(self, start: str, end: str, refresh: bool) -> dict:
+        today = await self.sync.today()
+        days = [d for d in await self._range(start, end) if d <= today]
+        return {"ok": True, "days": [S.day_row(d.isoformat(), **await self.sync.day_all(d, refresh)) for d in days]}
+
+    async def sleep(self, date: str) -> dict:
+        d = await self.sync.resolve(date)
+        return {"ok": True, "date": d.isoformat(), "sleep": S.sleep_row(await self.sync.day(d, "sleep")),
+                "hrv": S.hrv_row(await self.sync.day(d, "hrv"))}
+
+    async def readiness(self, date: str) -> dict:
+        d = await self.sync.resolve(date)
+        st = await self.sync.day(d, "stats") or {}
+        return {"ok": True, "date": d.isoformat(), "readiness": S.readiness_row(await self.sync.day(d, "readiness")),
+                "training": S.training_row(await self.sync.day(d, "training_status")),
+                "hrv": S.hrv_row(await self.sync.day(d, "hrv")),
+                "body_battery": S._clean({"high": st.get("bodyBatteryHighestValue"), "low": st.get("bodyBatteryLowestValue"),
+                                          "now": st.get("bodyBatteryMostRecentValue")}),
+                "resting_hr": st.get("restingHeartRate"), "stress_avg": st.get("averageStressLevel")}
+
+    async def activities(self, start: str, end: str, type: str, limit: int) -> dict:
+        a, b = sorted((await self.sync.resolve(start), await self.sync.resolve(end)))
+        acts, source = await self.sync.activities(a, b, type, max(1, min(limit, 200)))
+        return {"ok": True, "source": source, "count": len(acts), "activities": [S.activity_row(x) for x in acts]}
+
+    async def _cached(self, kind: str, key: str, method: str, *args, refresh=False):
+        hit = None if refresh else self.store.get(kind, key)
+        if hit:
+            return hit[0]
+        value = await self.g.call(method, *args)
+        self.store.put(kind, key, value)
+        return value
+
+    async def activity(self, activity_id: int, laps: bool, refresh: bool) -> dict:
+        aid = str(int(activity_id))
+        a = await self._cached("activity", aid, "get_activity", aid, refresh=refresh) or {}
+        flat = {**(a.get("summaryDTO") or {}), "activityId": a.get("activityId"), "activityName": a.get("activityName"),
+                "activityType": a.get("activityTypeDTO") or a.get("activityType"), "description": a.get("description"),
+                "locationName": a.get("locationName")}
+        flat["avgPower"], flat["normPower"] = flat.get("averagePower"), flat.get("normalizedPower")
+        flat["aerobicTrainingEffect"] = flat.get("trainingEffect")
+        flat["averageRunningCadenceInStepsPerMinute"] = flat.get("averageRunCadence")
+        out = {"ok": True, "activity": S.activity_row(flat)}
+        if laps:
+            out["laps"] = S.lap_rows(await self._cached("activity_splits", aid, "get_activity_splits", aid, refresh=refresh))
+            try:
+                zones = await self._cached("activity_hr_zones", aid, "get_activity_hr_in_timezones", aid, refresh=refresh)
+                out["hr_zones_min"] = {f"z{z.get('zoneNumber')}": round((z.get("secsInZone") or 0) / 60, 1)
+                                       for z in zones or [] if isinstance(z, dict)}
+            except GarminError:
+                pass
+        return out
+
+    async def activity_stream(self, activity_id: int, metrics: list[str] | None, max_points: int) -> dict:
+        n = max(10, min(int(max_points), 2000))
+        d = await self.g.call("get_activity_details", str(int(activity_id)), n, 0)
+        return {"ok": True, **S.stream(d, metrics or ["sumDuration", "sumDistance", "directHeartRate", "directSpeed",
+                                                       "directElevation", "directPower", "directRunCadence"])}
+
+    async def garmin_get(self, method: str, args: dict | None, max_chars: int) -> dict:
+        from garminconnect import Garmin
+        if not method.startswith("get_") or not callable(getattr(Garmin, method, None)):
+            names = sorted(n for n in dir(Garmin) if n.startswith("get_") and (not method or method.lower() in n))
+            return {"ok": False, "error": f"unknown read method {method!r}", "did_you_mean": names[:80]}
+        return {"ok": True, "result": _trim(await self.g.call(method, **(args or {})), max(1000, min(max_chars, 200_000)))}
+
+    # --- writes ----------------------------------------------------------------------------------------------------
+    async def workouts(self, limit: int) -> dict:
+        ws = await self.g.call("get_workouts", 0, max(1, min(limit, 100)))
+        return {"ok": True, "workouts": [W.describe(w) for w in ws or []]}
+
+    async def workout_get(self, workout_id: int) -> dict:
+        return {"ok": True, "workout": W.describe(await self.g.call("get_workout_by_id", int(workout_id)))}
+
+    async def workout_create(self, name, sport, steps, description, date, push_to_watch) -> dict:
+        payload = W.build(name, sport, steps, description)
+        day = (await self.sync.resolve(date)).isoformat() if date else ""
+        created = await self.g.call("upload_workout", payload)
+        wid = (created or {}).get("workoutId")
+        out = {"ok": True, "workout_id": wid, "name": payload["workoutName"],
+               "est_min": round(payload["estimatedDurationInSecs"] / 60, 1)}
+        if wid and day:
+            try:
+                out["scheduled"] = _sched(await self.g.call("schedule_workout", wid, day), day)
+            except GarminError as e:
+                out |= {"ok": False, "error": f"workout created but not scheduled: {e}"}
+        if wid and push_to_watch:
+            try:
+                await self.g.call("push_workout_to_device", wid)
+                out["pushed_to_watch"] = True
+            except GarminError as e:
+                out["pushed_to_watch"] = f"failed: {e}"
+        return out
+
+    async def workout_schedule(self, workout_id: int, date: str) -> dict:
+        day = (await self.sync.resolve(date)).isoformat()
+        return {"ok": True, "scheduled": _sched(await self.g.call("schedule_workout", int(workout_id), day), day)}
+
+    async def calendar(self, start: str, end: str) -> dict:
+        a, b = sorted((await self.sync.resolve(start), await self.sync.resolve(end)))
+        items = await self.g.call("get_scheduled_workouts_by_period", a.isoformat(), b.isoformat())
+        return {"ok": True, "scheduled": [_sched(x) for x in items or []]}
+
+    async def log_weight(self, kg: float, when: str) -> dict:
+        if not 20 <= float(kg) <= 400:
+            raise ValueError("kg must be between 20 and 400")
+        await self.g.call("add_weigh_in", float(kg), "kg", when or "")
+        return {"ok": True, "logged_kg": float(kg)}
+
+    async def activity_update(self, activity_id: int, name: str, description: str | None) -> dict:
+        aid, done = str(int(activity_id)), []
+        if name:
+            await self.g.call("set_activity_name", aid, name[:200]); done.append("name")
+        if description is not None:
+            await self.g.call("set_activity_description", aid, description[:2000]); done.append("description")
+        if not done:
+            raise ValueError("give name and/or description")
+        self.store.put("activity", aid, await self.g.call("get_activity", aid))
+        return {"ok": True, "updated": done}
+
+
+def _sched(x, day: str = "") -> dict:
+    """A scheduled-workout record without the full step tree."""
+    if not isinstance(x, dict):
+        return {"date": day} if day else {}
+    w = x.get("workout") if isinstance(x.get("workout"), dict) else {}
+    out = {"scheduled_id": x.get("workoutScheduleId") or x.get("scheduledWorkoutId") or x.get("id"),
+           "date": x.get("calendarDate") or x.get("date") or x.get("scheduleDate") or day,
+           "workout_id": w.get("workoutId") or x.get("workoutId"),
+           "name": w.get("workoutName") or x.get("workoutName") or x.get("title"),
+           "sport": (w.get("sportType") or {}).get("sportTypeKey") or x.get("sportTypeKey")}
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def register_tools(mcp: FastMCP, svc: Service) -> None:
+    async def status() -> str:
+        """Is Garmin connected, which devices are on the account, the athlete's time zone and today's date, what the
+        local cache holds and when the background sync last ran."""
+        return await _safe(svc.status(), 30)
+
+    async def daily(start: str = "-6", end: str = "today", refresh: bool = False) -> str:
+        """One compact row per day (max 62): steps, distance, calories, intensity minutes, resting/min/max HR, stress,
+        Body Battery high/low/charged/drained, SpO2, respiration, sleep (hours, score, deep, REM, start, end), HRV (last
+        night, weekly average, status), training readiness (score, level) and training status (status, VO2max, acute and
+        chronic load, ratio). Finished days come from the local cache; today and yesterday are at most 15 min old.
+        refresh=true refetches everything from Garmin."""
+        return await _safe(svc.daily(start, end, refresh))
+
+    async def sleep(date: str = "today") -> str:
+        """One night in detail (the night that ENDED on `date`): duration, stages, score and its feedback, start/end,
+        respiration, stress, SpO2, overnight HRV with baseline and status, resting HR, Body Battery change."""
+        return await _safe(svc.sleep(date), 60)
+
+    async def readiness(date: str = "today") -> str:
+        """Recovery picture for one day: training readiness (score, level, recovery time, contributing factors),
+        training status, VO2max, acute/chronic load, HRV status, Body Battery and resting HR."""
+        return await _safe(svc.readiness(date), 60)
+
+    async def activities(start: str = "-13", end: str = "today", type: str = "", limit: int = 50) -> str:
+        """Recorded activities in a date range, newest first: id, name, start, type, distance, duration, elevation, HR,
+        pace or speed, calories, training effect, training load, power, cadence. type is Garmin's activity type key
+        (running, trail_running, cycling, hiking, lap_swimming, strength_training, ...). `source` says whether the list
+        came from Garmin or, when Garmin could not be reached, from the local cache."""
+        return await _safe(svc.activities(start, end, type, limit), 60)
+
+    async def activity(activity_id: int, laps: bool = True, refresh: bool = False) -> str:
+        """One activity: its summary, and with laps=true every lap (distance, time, pace, HR, elevation, power, cadence)
+        plus minutes in each heart-rate zone."""
+        return await _safe(svc.activity(activity_id, laps, refresh), 60)
+
+    async def activity_stream(activity_id: int, metrics: list[str] | None = None, max_points: int = 300) -> str:
+        """Time series of one activity, downsampled by Garmin to about max_points rows (10..2000): {columns, rows}.
+        Default columns: sumDuration (s), sumDistance (m), directHeartRate, directSpeed (m/s), directElevation (m),
+        directPower, directRunCadence. `available` lists every metric key this activity has (directLatitude,
+        directLongitude, directAirTemperature, directVerticalOscillation, ...); pass the ones you want in metrics."""
+        return await _safe(svc.activity_stream(activity_id, metrics, max_points), 90)
+
+    async def garmin_get(method: str, args: dict | None = None, max_chars: int = 20000) -> str:
+        """Call any read-only get_* method of python-garminconnect with keyword args, e.g.
+        garmin_get('get_race_predictions'), garmin_get('get_endurance_score', {'startdate': '2026-12-01'}),
+        garmin_get('get_body_composition', {'startdate': '2026-11-01', 'enddate': '2026-12-01'}),
+        garmin_get('get_heart_rates', {'cdate': '2026-12-20'}), garmin_get('get_personal_record'),
+        garmin_get('get_gear_stats', ...). An unknown name returns the matching method names (method='' lists them all).
+        The raw result is cut at max_chars."""
+        return await _safe(svc.garmin_get(method, args, max_chars), 90)
+
+    async def workouts(limit: int = 30) -> str:
+        """Structured workouts saved on the Garmin account (id, name, sport, estimated minutes), newest first."""
+        return await _safe(svc.workouts(limit), 60)
+
+    async def workout_get(workout_id: int) -> str:
+        """One saved workout with its steps as an outline."""
+        return await _safe(svc.workout_get(workout_id), 60)
+
+    async def workout_create(name: str, sport: str, steps: list[dict], description: str = "", date: str = "",
+                             push_to_watch: bool = False) -> str:
+        """Create a structured workout on the Garmin account and, with date, schedule it on that day so the watch
+        picks it up at its next sync and offers it that day. push_to_watch=true also queues it to the watch directly.
+        sport: running | cycling | swimming | strength_training | cardio_training | hiit | yoga | pilates | mobility |
+        other (Garmin has no hiking/walking workout type: use other).
+        steps: a list of steps and repeat groups, e.g.
+          [{"type":"warmup","duration":"15:00","target":{"hr_zone":2}},
+           {"repeat":5,"steps":[{"type":"interval","distance":"1km","target":{"pace":["4:20","4:10"]},"note":"relaxed"},
+                                {"type":"recovery","duration":"2:00"}]},
+           {"type":"cooldown","duration":"10:00"}]
+        step type: warmup | interval | recovery | rest | cooldown | other. End with duration ("mm:ss", "90s", "10min")
+        OR distance ("400m", "1.5km", "1mi"); neither = until the lap button.
+        target (optional, one of): {"hr_zone":1-5} | {"hr":[low,high]} | {"pace":["5:00","4:40"]} (min:ss per km) |
+        {"speed_kmh":[low,high]} | {"power_zone":1-7} | {"power":[low,high]} | {"cadence":[low,high]}.
+        Returns workout_id (and the scheduled entry)."""
+        return await _safe(svc.workout_create(name, sport, steps, description, date, push_to_watch), 90)
+
+    async def workout_schedule(workout_id: int, date: str) -> str:
+        """Put a saved workout on the Garmin calendar for a day; it syncs to the watch."""
+        return await _safe(svc.workout_schedule(workout_id, date), 60)
+
+    async def workout_unschedule(scheduled_id: int) -> str:
+        """Remove one calendar entry (scheduled_id from calendar()); the workout itself stays saved."""
+        async def run():
+            await svc.g.call("unschedule_workout", int(scheduled_id))
+            return {"ok": True, "unscheduled": int(scheduled_id)}
+        return await _safe(run(), 60)
+
+    async def workout_delete(workout_id: int) -> str:
+        """Delete a saved workout from the Garmin account for good (its calendar entries go with it)."""
+        async def run():
+            await svc.g.call("delete_workout", int(workout_id))
+            return {"ok": True, "deleted": int(workout_id)}
+        return await _safe(run(), 60)
+
+    async def workout_push(workout_id: int, device_id: int = 0) -> str:
+        """Queue a saved workout for the watch right now (delivered at its next sync), without a calendar date.
+        device_id 0 = the device last used; status() lists device ids."""
+        async def run():
+            await svc.g.call("push_workout_to_device", int(workout_id), int(device_id) or None)
+            return {"ok": True, "pushed": int(workout_id)}
+        return await _safe(run(), 60)
+
+    async def calendar(start: str = "today", end: str = "+14") -> str:
+        """Workouts scheduled on the Garmin calendar in a date range: scheduled_id, date, workout_id, name, sport."""
+        return await _safe(svc.calendar(start, end), 60)
+
+    async def log_weight(kg: float, when: str = "") -> str:
+        """Record a weigh-in on Garmin Connect. when: ISO timestamp 'YYYY-MM-DDTHH:MM:SS' (empty = now)."""
+        return await _safe(svc.log_weight(kg, when), 60)
+
+    async def activity_update(activity_id: int, name: str = "", description: str | None = None) -> str:
+        """Rename an activity and/or set its description (notes) on Garmin Connect."""
+        return await _safe(svc.activity_update(activity_id, name, description), 60)
+
+    async def sync_now(days: int = 2) -> str:
+        """Refresh the last `days` days (1..14) and the recent activity list from Garmin now, and backfill some history."""
+        async def run():
+            return {"ok": True, **await svc.sync.run_once(max(1, min(int(days), 14)))}
+        return await _safe(run())
+
+    for fn, ann in ((status, RO), (daily, RO), (sleep, RO), (readiness, RO), (activities, RO), (activity, RO),
+                    (activity_stream, RO), (garmin_get, RO), (workouts, RO), (workout_get, RO), (calendar, RO),
+                    (workout_create, RW), (workout_schedule, RW), (workout_unschedule, DEL), (workout_delete, DEL),
+                    (workout_push, RW), (log_weight, RW), (activity_update, RW), (sync_now, RO)):
+        mcp.add_tool(fn, name=fn.__name__, annotations=ann, structured_output=False)
+
+
+class AuthGate:
+    """/mcp always needs a live OAuth bearer: there is no trusted listener and no static token."""
+
+    def __init__(self, app, oauth: OAuth):
+        self.app, self.oauth = app, oauth
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+        hdr = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        a = hdr.get("authorization", "")
+        tok = (a[7:].strip() or None) if a[:7].lower() == "bearer " else None
+        if self.oauth.check(tok):
+            return await self.app(scope, receive, send)
+        body = json.dumps({"error": "invalid_token" if tok else "unauthorized",
+                           "error_description": "OAuth bearer token required"}).encode()
+        await send({"type": "http.response.start", "status": 401, "headers": [
+            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"cache-control", b"no-store"),
+            (b"www-authenticate", self.oauth.challenge_header(hdr, scope.get("scheme", "http")).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+def secure_secrets(d) -> None:
+    """The secrets dir must be 700 and every file in it 600, owned by us: tighten what is looser, refuse foreign ones."""
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for p in [d, *d.rglob("*")]:
+        st = p.lstat()
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f"{p} is not owned by uid {os.getuid()}: refusing to start")
+        if not p.is_symlink() and st.st_mode & 0o077:
+            os.chmod(p, 0o700 if p.is_dir() else 0o600)
+            log.warning("tightened permissions on %s", p)
+
+
+def create_app(cfg: Settings | None = None, client: GarminClient | None = None, store: Store | None = None) -> Starlette:
+    cfg = cfg or settings()
+    client = client or GarminClient(cfg.tokens_dir)
+    store = store or Store(cfg.db)
+    sync = Sync(client, store, cfg.tz, cfg.backfill_days)
+    svc = Service(client, store, sync)
+    mcp = FastMCP("garmin-sync", instructions=INSTRUCTIONS, host=cfg.host, port=cfg.port, streamable_http_path="/mcp",
+                  stateless_http=True, json_response=True,
+                  transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
+                                                               allowed_hosts=list(cfg.allowed_hosts),
+                                                               allowed_origins=list(cfg.allowed_origins)))
+    register_tools(mcp, svc)
+    oauth = OAuth(cfg.oauth_store, cfg.password_file, cfg.public_url, list(cfg.allowed_hosts), public_port=cfg.port)
+    gated = AuthGate(mcp.streamable_http_app(), oauth)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        secure_secrets(cfg.secrets)
+        task = asyncio.create_task(sync.loop(cfg.sync_minutes)) if cfg.sync_minutes > 0 else None
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            if task:
+                task.cancel()
+
+    async def health(request):
+        from starlette.responses import PlainTextResponse
+        return PlainTextResponse("ok")
+
+    app = Starlette(routes=oauth.routes() + [Route("/healthz", health), Route("/mcp", gated), Route("/mcp/{rest:path}", gated)],
+                    lifespan=lifespan)
+    app.state.svc, app.state.oauth, app.state.mcp = svc, oauth, mcp
+    return app
+
+
+def serve(cfg: Settings | None = None) -> None:
+    cfg = cfg or settings()
+    if not cfg.password_file.is_file() or not cfg.password_file.read_text().strip():
+        log.warning("no OAuth password at %s: nobody can authorize", cfg.password_file)
+    # proxy_headers=False: the socket peer is never replaced by X-Forwarded-For
+    uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, proxy_headers=False, server_header=False, log_level="info",
+                timeout_keep_alive=30)

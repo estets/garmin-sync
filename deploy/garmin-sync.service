@@ -1,0 +1,41 @@
+# garmin-sync: installed to /etc/systemd/system by deploy/install.sh (placeholders @...@ filled in there).
+[Unit]
+Description=garmin-sync: Garmin Connect <-> Claude MCP server (127.0.0.1:8798, OAuth only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@DIR@
+Environment=HOME=@HOME@
+Environment=PYTHONUNBUFFERED=1
+Environment=GARMIN_SYNC_PUBLIC_URL=https://@HOSTNAME@
+# overrides (GARMIN_SYNC_TZ=Europe/Zurich, GARMIN_SYNC_SYNC_MINUTES=20, GARMIN_SYNC_BACKFILL_DAYS=60, ...) without editing the unit
+EnvironmentFile=-@HOME@/.config/garmin-sync/env
+ExecStart=@DIR@/.venv/bin/garmin-sync serve
+Restart=on-failure
+RestartSec=5
+
+Nice=10
+CPUQuota=100%
+MemoryMax=400M
+TasksMax=64
+
+# Unlike lb-hub this service is no shell: it only needs its own two directories and the network.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@HOME@/.config/garmin-sync @HOME@/.local/share/garmin-sync
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
