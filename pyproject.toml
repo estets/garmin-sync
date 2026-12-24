@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "garmin-sync"
+version = "0.2.0"
+description = "Self-hosted Garmin Connect <-> Claude bridge: an MCP server that reads health/training data and writes workouts back to the watch"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+keywords = ["garmin", "garmin-connect", "mcp", "claude", "fitness"]
+classifiers = ["Programming Language :: Python :: 3", "Operating System :: POSIX :: Linux", "Topic :: Internet :: WWW/HTTP"]
+dependencies = [
+    "garminconnect>=0.3.22,<0.4",
+    "mcp>=1.20,<2",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27", "ruff>=0.5"]
+
+[project.scripts]
+garmin-sync = "garmin_sync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["garmin_sync*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E701", "E702", "E731"]
+
+[tool.ruff.lint.per-file-ignores]
+"garmin_sync/oauth.py" = ["E501"]
+"tests/*" = ["E501"]

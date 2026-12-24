@@ -1,0 +1,15 @@
+# Cloudflare tunnel "garmin-sync": @HOSTNAME@ -> 127.0.0.1:@PORT@ (garmin-sync, OAuth only)
+[Unit]
+Description=Cloudflare tunnel for garmin-sync (@HOSTNAME@, OAuth only)
+After=network-online.target garmin-sync.service
+Wants=network-online.target
+
+[Service]
+User=@USER@
+ExecStart=@CLOUDFLARED@ tunnel --no-autoupdate --config @HOME@/.cloudflared/garmin-sync.yml run
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
