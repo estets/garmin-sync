@@ -70,6 +70,12 @@ endurance score, body composition, gear, heart-rate day curve, ...) · `sync_now
 Write: `workout_create` (optionally scheduled on a date and pushed to the watch) · `workout_schedule` ·
 `workout_unschedule` · `workout_delete` · `workout_push` · `log_weight` · `activity_update`
 
+Settings: `settings` reads what Garmin Connect holds for the watch and the athlete (alarms, heart-rate alerts,
+pulse-ox, time and date format, units, sleep times, heart-rate and power zones, step goal) and `settings_update`
+changes them, reporting what changed as read back from Garmin. Unknown setting names are refused, and watch changes
+arrive at the watch's next sync. Data screens, watch faces, activity profiles and sensors live only on the watch and
+are not reachable.
+
 ### Units
 
 Results follow the Garmin account's measurement system (`status` shows it): with US units, land activities come in miles,

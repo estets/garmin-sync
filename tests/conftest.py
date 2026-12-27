@@ -1,3 +1,4 @@
+import copy
 import time
 
 import pytest
@@ -15,6 +16,18 @@ class FakeGarmin:
         self.fail = {}                      # method -> exception to raise
         self.workouts = {}
         self.system = "metric"
+        self.device = {"deviceId": 7, "timeFormat": "time_twelve_hr", "backlightMode": None, "supportedLanguages": [{"id": 0, "name": "en"}],
+                       "alarms": [{"alarmId": 1, "alarmMode": "OFF", "alarmTime": 480, "alarmDays": ["ONCE"], "alarmMessage": None}],
+                       "activityTracking": {"highHrAlertEnabled": True, "highHrAlertThreshold": 120, "moveAlertEnabled": None},
+                       "liveEventSharingMsgContents": ["CUMULATIVE_TIME", "PACE"],
+                       "controlsMenuList": [{"id": "FLASHLIGHT", "index": 2, "required": None}, {"id": "LTE", "index": 1, "required": None}]}
+        self.user = {"id": 5, "userData": {"weight": 78500.0, "measurementSystem": "statute_us", "birthDate": "1990-01-01",
+                                            "weatherLocation": {"useFixedLocation": None, "postalCode": None}},
+                     "userSleep": {"sleepTime": 79200, "wakeTime": 21600}}
+        self.hr = [{"sport": "DEFAULT", "trainingMethod": "HR_MAX", "maxHeartRateUsed": 175, "zone1Floor": 88, "zone2Floor": 105}]
+        self.power = [{"sport": "CYCLING", "functionalThresholdPower": 218.0, "zone2Floor": 120.0},
+                      {"sport": "RUNNING", "functionalThresholdPower": 402.0, "zone2Floor": 322.0}]
+        self.steps = {"deviceGoal": 4670, "userGoal": 0, "userGoalCategory": "my-auto", "goalType": "STEPS"}
 
     def _rec(self, name, *a, **k):
         self.calls.append((name, a, k))
@@ -82,6 +95,25 @@ class FakeGarmin:
     def push_workout_to_device(self, wid, dev=None): self._rec("push_workout_to_device", wid, dev); return {}
     def delete_workout(self, wid): self._rec("delete_workout", wid)
     def add_weigh_in(self, kg, unit, ts): self._rec("add_weigh_in", kg, unit, ts)
+
+    # settings: shapes as Garmin returns them for a fenix, cut down
+    def get_device_settings(self, dev): self._rec("get_device_settings", dev); return copy.deepcopy(self.device)
+    def update_device_settings(self, dev, s): self._rec("update_device_settings", dev, s); self.device = copy.deepcopy(s)
+    def get_user_profile(self): self._rec("get_user_profile"); return copy.deepcopy(self.user)
+
+    def update_user_settings(self, s):
+        self._rec("update_user_settings", s)
+        self.user |= copy.deepcopy(s)
+
+    def get_heart_rate_zones_v2(self): self._rec("get_heart_rate_zones_v2"); return copy.deepcopy(self.hr)
+    def update_heart_rate_zones(self, z): self._rec("update_heart_rate_zones", z); self.hr = copy.deepcopy(z)
+    def get_power_zones(self): self._rec("get_power_zones"); return copy.deepcopy(self.power)
+    def update_power_zones(self, z): self._rec("update_power_zones", z); self.power = copy.deepcopy(z)
+    def get_steps_goal(self): self._rec("get_steps_goal"); return dict(self.steps)
+
+    def set_steps_goal(self, n):
+        self._rec("set_steps_goal", n)
+        self.steps |= {"userGoal": n or 0, "userGoalCategory": "manual" if n else "my-auto"}
 
     def get_activity(self, aid):
         self._rec("get_activity", aid)

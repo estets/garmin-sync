@@ -18,6 +18,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 from . import summarize as S
+from . import watch as WS
 from . import workouts as W
 from .config import Settings, settings
 from .garmin import GarminClient, GarminError
@@ -39,6 +40,9 @@ Dates are YYYY-MM-DD in the athlete's time zone; 'today', 'yesterday', '-7'
   garmin_get(method, args), which calls any read-only get_* method of python-garminconnect.
 - To put a session on the watch: workout_create(name, sport, steps, date=...) creates it and schedules it on that day;
   it reaches the watch at its next sync with Garmin Connect. workout_push sends one to the watch right away instead.
+- settings() shows what Garmin Connect holds of the watch's and the athlete's settings (alarms, heart-rate alerts,
+  formats, units, heart-rate and power zones, step goal); settings_update(area, changes) changes them. Ask the athlete
+  before changing a setting they did not ask for. Data screens, watch faces and activity profiles are not reachable.
 - Every result is compact JSON; on failure {ok:false,error}. If the error says Garmin is not connected, the owner has
   to run `garmin-sync login` on the server."""
 
@@ -186,6 +190,69 @@ class Service:
             names = sorted(n for n in dir(Garmin) if n.startswith("get_") and (not method or method.lower() in n))
             return {"ok": False, "error": f"unknown read method {method!r}", "did_you_mean": names[:80]}
         return {"ok": True, "result": _trim(await self.g.call(method, **(args or {})), max(1000, min(max_chars, 200_000)))}
+
+    async def _device(self, device_id: int) -> int:
+        if device_id:
+            return int(device_id)
+        devs = await self.g.call("get_devices") or []
+        if not devs:
+            raise ValueError("no device on the Garmin account")
+        return int(devs[0]["deviceId"])
+
+    async def _settings_raw(self, area: str, device_id: int = 0):
+        if area == "watch":
+            return await self.g.call("get_device_settings", await self._device(device_id))
+        if area == "user":
+            return await self.g.call("get_user_profile")
+        if area == "hr_zones":
+            return {"zones": await self.g.call("get_heart_rate_zones_v2")}
+        if area == "power_zones":
+            return {"zones": await self.g.call("get_power_zones")}
+        if area == "steps_goal":
+            return await self.g.call("get_steps_goal")
+        raise ValueError(f"unknown area {area!r}; areas: {', '.join(WS.AREAS)}")
+
+    async def settings(self, area: str, device_id: int) -> dict:
+        out = {"ok": True}
+        for a in ([area] if area else WS.AREAS):
+            raw = await self._settings_raw(a, device_id)
+            out[a] = WS.watch_view(raw) if a == "watch" else WS.prune(raw.get("zones") if "zones" in a else raw)
+        return out
+
+    async def settings_update(self, area: str, changes: dict, device_id: int) -> dict:
+        before = await self._settings_raw(area, device_id)
+        if area == "watch":
+            dev = await self._device(device_id)
+            await self.g.call("update_device_settings", dev, WS.merge(before, changes, area))    # the whole object, as the app sends it
+        elif area == "user":
+            merged = WS.merge(before, changes, area)
+            await self.g.call("update_user_settings", {k: merged[k] for k in changes})
+        elif area in ("hr_zones", "power_zones"):
+            sport = str((changes or {}).get("sport") or "")
+            if not sport:
+                raise ValueError("changes need the sport, e.g. {\"sport\": \"DEFAULT\", \"zone2Floor\": 110}")
+            new = WS.merge(WS.pick_sport(before["zones"], sport), {k: v for k, v in changes.items() if k != "sport"} or {}, area)
+            if area == "hr_zones":
+                await self.g.call("update_heart_rate_zones", [new])
+            else:                                                                                # this endpoint takes every sport
+                await self.g.call("update_power_zones", [new if z is WS.pick_sport(before["zones"], sport) else z for z in before["zones"]])
+        elif area == "steps_goal":
+            steps = (changes or {}).get("steps")
+            if set(changes or {}) != {"steps"} or not isinstance(steps, int) or isinstance(steps, bool) or not 0 <= steps <= 100_000:
+                raise ValueError("changes must be {\"steps\": N} with N from 1 to 100000, or 0 for Garmin's automatic goal")
+            await self.g.call("set_steps_goal", steps or None)
+        after = await self._settings_raw(area, device_id)
+        if "zones" in area:
+            sport = str(changes["sport"])
+            changed = WS.diff(WS.pick_sport(before["zones"], sport), WS.pick_sport(after["zones"], sport))
+        else:
+            changed = WS.diff(before, after)
+        out = {"ok": True, "area": area, "changed": changed}
+        if not changed:
+            out["note"] = "Garmin accepted the request but nothing reads back differently (already set, or not applied)"
+        elif area != "steps_goal":
+            out["note"] = "saved on Garmin Connect; the watch takes it at its next sync"
+        return out
 
     # --- writes ----------------------------------------------------------------------------------------------------
     async def workouts(self, limit: int) -> dict:
@@ -398,6 +465,25 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
         """Rename an activity and/or set its description (notes) on Garmin Connect."""
         return await _safe(svc.activity_update(activity_id, name, description), 60)
 
+    async def settings(area: str = "", device_id: int = 0) -> str:
+        """Settings Garmin Connect holds for the watch and the athlete, without empty fields. area: 'watch' (alarms with
+        time as HH:MM and alarmTime in minutes after midnight, heart-rate alerts and pulse-ox under activityTracking,
+        time/date format, units, start of week, intensity-minute zones, controls menu), 'user' (weight in grams, height
+        in cm, units, sleep and wake time, ...), 'hr_zones', 'power_zones' (per sport), 'steps_goal'; empty = all.
+        device_id defaults to the first watch on the account."""
+        return await _safe(svc.settings(area, device_id), 90)
+
+    async def settings_update(area: str, changes: dict, device_id: int = 0) -> str:
+        """Change settings; read them with settings() first and use the same names. changes is laid over the current
+        values, so give only what changes. Returns {changed: {path: [old, new]}} as read back from Garmin.
+        - watch: e.g. {"activityTracking": {"highHrAlertThreshold": 130}} or {"timeFormat": "time_twenty_four_hr"}.
+          A list (alarms) is replaced whole: send every alarm from settings(), edited.
+        - user: e.g. {"userData": {"measurementSystem": "metric"}} or {"userSleep": {"sleepTime": 79200}}.
+        - hr_zones / power_zones: one sport at a time, e.g. {"sport": "DEFAULT", "maxHeartRateUsed": 178, "zone2Floor": 107}.
+        - steps_goal: {"steps": 8000}; {"steps": 0} returns to Garmin's automatic goal.
+        Unknown setting names are refused. Watch settings reach the watch at its next sync."""
+        return await _safe(svc.settings_update(area, changes, device_id), 90)
+
     async def sync_now(days: int = 2) -> str:
         """Refresh the last `days` days (1..14) and the recent activity list from Garmin now, and backfill some history."""
         async def run():
@@ -407,7 +493,8 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
     for fn, ann in ((status, RO), (daily, RO), (sleep, RO), (readiness, RO), (activities, RO), (activity, RO),
                     (activity_stream, RO), (garmin_get, RO), (workouts, RO), (workout_get, RO), (calendar, RO),
                     (workout_create, RW), (workout_schedule, RW), (workout_unschedule, DEL), (workout_delete, DEL),
-                    (workout_push, RW), (log_weight, RW), (activity_update, RW), (sync_now, RO)):
+                    (workout_push, RW), (log_weight, RW), (activity_update, RW), (sync_now, RO), (settings, RO),
+                    (settings_update, RW)):
         mcp.add_tool(fn, name=fn.__name__, annotations=ann, structured_output=False)
 
 

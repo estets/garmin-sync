@@ -198,3 +198,54 @@ def test_init_creates_the_password_once(cfg, capsys):
     assert len(pw) >= 20 and cfg.password_file.stat().st_mode & 0o777 == 0o600
     assert cmd_init(cfg) == 0 and cfg.password_file.read_text().strip() == pw      # never replaced
     assert pw not in capsys.readouterr().out                                       # and never printed
+
+
+async def test_settings_read_and_write(cfg, client, store, fake):
+    import random
+    async with serving(cfg, client, store) as http:
+        token = (await authorize(http))[0].json()["access_token"]
+        s = await call(http, token, "settings")
+        w = s["watch"]
+        assert w["timeFormat"] == "time_twelve_hr" and "backlightMode" not in w and "supportedLanguages" not in w    # no nulls, no capability lists
+        assert w["alarms"] == [{"alarmId": 1, "alarmMode": "OFF", "alarmTime": 480, "alarmDays": ["ONCE"], "time": "08:00"}]
+        assert w["controlsMenuList"] == ["LTE", "FLASHLIGHT"] and w["activityTracking"] == {"highHrAlertEnabled": True, "highHrAlertThreshold": 120}
+        assert s["user"]["userSleep"]["sleepTime"] == 79200 and s["hr_zones"][0]["maxHeartRateUsed"] == 175
+        assert s["power_zones"][1]["sport"] == "RUNNING" and s["steps_goal"]["deviceGoal"] == 4670
+        assert set(await call(http, token, "settings", area="hr_zones")) == {"ok", "hr_zones"}
+
+        fake.calls.clear()
+        r = await call(http, token, "settings_update", area="watch", changes={"activityTracking": {"highHrAlertThreshold": 130}})
+        assert r["changed"] == {"activityTracking.highHrAlertThreshold": [120, 130]} and "next sync" in r["note"]
+        dev, sent = next(c for c in fake.calls if c[0] == "update_device_settings")[1]
+        assert dev == 7 and sent["activityTracking"] == {"highHrAlertEnabled": True, "highHrAlertThreshold": 130, "moveAlertEnabled": None}
+        assert sent["alarms"] == fake.device["alarms"] and sent["timeFormat"] == "time_twelve_hr"        # the whole object goes back
+        random.shuffle(fake.device["liveEventSharingMsgContents"])                                       # Garmin reorders such lists
+        r = await call(http, token, "settings_update", area="watch", changes={"timeFormat": "time_twelve_hr"})
+        assert r["changed"] == {} and "nothing reads back differently" in r["note"]
+        alarms = [{**fake.device["alarms"][0], "alarmMode": "ON", "alarmTime": 390}]
+        r = await call(http, token, "settings_update", area="watch", changes={"alarms": alarms})
+        assert fake.device["alarms"][0]["alarmTime"] == 390 and "alarms" in r["changed"]
+
+        for changes, msg in (({"timeFromat": "x"}, "unknown setting 'timeFromat'"), ({"deviceId": 9}, "cannot be changed"),
+                             ({"supportedLanguages": []}, "cannot be changed"), ({"activityTracking": {"nope": 1}}, "unknown setting 'activityTracking.nope'"),
+                             ({"activityTracking": 5}, "is an object"), ({}, "non-empty")):
+            assert msg in (await call(http, token, "settings_update", area="watch", changes=changes))["error"], changes
+        assert len([c for c in fake.calls if c[0] == "update_device_settings"]) == 3                                                     # refused before any write
+
+        r = await call(http, token, "settings_update", area="user", changes={"userData": {"measurementSystem": "metric"}})
+        assert r["changed"] == {"userData.measurementSystem": ["statute_us", "metric"]} and fake.user["userData"]["weight"] == 78500.0
+        assert "cannot be changed" in (await call(http, token, "settings_update", area="user", changes={"id": 1}))["error"]
+
+        r = await call(http, token, "settings_update", area="hr_zones", changes={"sport": "default", "maxHeartRateUsed": 178})
+        assert r["changed"] == {"maxHeartRateUsed": [175, 178]} and fake.hr[0]["zone2Floor"] == 105
+        r = await call(http, token, "settings_update", area="power_zones", changes={"sport": "RUNNING", "functionalThresholdPower": 410.0})
+        assert r["changed"] == {"functionalThresholdPower": [402.0, 410.0]} and fake.power[0]["functionalThresholdPower"] == 218.0
+        assert "no zones for sport 'ROWING'" in (await call(http, token, "settings_update", area="hr_zones", changes={"sport": "ROWING", "zone1Floor": 1}))["error"]
+        assert "need the sport" in (await call(http, token, "settings_update", area="hr_zones", changes={"zone1Floor": 1}))["error"]
+
+        r = await call(http, token, "settings_update", area="steps_goal", changes={"steps": 8000})
+        assert r["changed"]["userGoal"] == [0, 8000] and ("set_steps_goal", (8000,), {}) in fake.calls
+        await call(http, token, "settings_update", area="steps_goal", changes={"steps": 0})
+        assert fake.steps["userGoalCategory"] == "my-auto"
+        assert "must be" in (await call(http, token, "settings_update", area="steps_goal", changes={"steps": -5}))["error"]
+        assert "unknown area" in (await call(http, token, "settings_update", area="faces", changes={"a": 1}))["error"]
