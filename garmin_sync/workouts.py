@@ -105,6 +105,13 @@ def pool_length(v) -> tuple[float, str] | None:
     return float(mt[1]), unit
 
 
+def swim_metres(m: float, unit: str) -> float:
+    """The metre value to store for a swim distance. Yard distances get 1 mm on top: Garmin Connect turns the
+    stored metres back into yards and rounds DOWN to whole pool lengths, so an exact 182.88 m (200 yd) can come out
+    a hair under 200 and show as 175 yd. A millimetre is far below one length, so nothing else changes."""
+    return round(m + 0.001, 3) if unit == "yd" else round(m, 2)
+
+
 def fmt_len(metres_: float, unit: str) -> str:
     """Metres -> '100yd' / '400m' in the given unit, without float noise."""
     n = round(metres_ / TO_M[unit], 2)
@@ -243,9 +250,10 @@ class _Builder:
                     if round(n) < 1 or abs(n - round(n)) > 0.02:
                         raise WorkoutError(f"{it['distance']} is not a whole number of {fmt_len(one, unit)} pool lengths "
                                            f"({fmt_len(m, unit)}): the watch counts whole lengths")
-                    s["endConditionValue"] = round(round(n) * one, 2)
+                    m = round(n) * one
                 else:
                     unit = given if given in UNITS else "m"
+                s["endConditionValue"] = swim_metres(m, unit)
                 s["preferredEndConditionUnit"] = dict(UNITS[unit])
             self.secs += m / DEFAULT_SPEED.get(self.sport, 2.8) * mult
         else:

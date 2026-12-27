@@ -86,17 +86,17 @@ def test_yard_pool_swim():
     w = W.build("Even 100s", "swim", YARD_SET, pool="25yd")
     assert w["poolLength"] == 25.0 and w["poolLengthUnit"] == YD and w["sportType"]["sportTypeKey"] == "swimming"
     wu, rep, kick, wall, cd = w["workoutSegments"][0]["workoutSteps"]
-    assert wu["endConditionValue"] == 182.88 and wu["preferredEndConditionUnit"] == YD
+    assert wu["endConditionValue"] == 182.881 and wu["preferredEndConditionUnit"] == YD
     assert wu["strokeType"] == {"strokeTypeId": 6, "strokeTypeKey": "free", "displayOrder": 6}
     assert wu["secondaryTargetType"]["workoutTargetTypeKey"] == "swim.instruction" and wu["secondaryTargetValueOne"] == 3
     main, rest = rep["workoutSteps"]
-    assert main["endConditionValue"] == 91.44 and main["preferredEndConditionUnit"] == YD and main["description"] == "even"
+    assert main["endConditionValue"] == 91.441 and main["preferredEndConditionUnit"] == YD and main["description"] == "even"
     assert main["targetType"]["workoutTargetTypeKey"] == "pace.zone"
     assert round(91.44 / main["targetValueOne"]) == 130 and round(91.44 / main["targetValueTwo"]) == 125    # 2:10 and 2:05 per 100 yd
     assert rest["stepType"]["stepTypeKey"] == "rest" and rest["endCondition"]["conditionTypeKey"] == "fixed.rest"
     assert rest["endConditionValue"] == 30 and "strokeType" not in rest and "preferredEndConditionUnit" not in rest
     assert kick["strokeType"]["strokeTypeKey"] == "drill" and kick["equipmentType"]["equipmentTypeKey"] == "kickboard"
-    assert kick["endConditionValue"] == 45.72
+    assert kick["endConditionValue"] == 45.721
     assert wall["stepType"]["stepTypeKey"] == "rest" and wall["endCondition"]["conditionTypeKey"] == "lap.button"
     assert cd["strokeType"]["strokeTypeKey"] == "any_stroke"
     assert w["estimatedDurationInSecs"] == round((182.88 + 6 * 91.44 + 45.72 + 91.44) / 0.9 + 6 * 30)
@@ -115,7 +115,7 @@ def test_metre_pool_and_no_pool():
     s = w["workoutSegments"][0]["workoutSteps"][0]
     assert w["poolLength"] == 50 and s["preferredEndConditionUnit"]["unitKey"] == "meter" and s["targetValueTwo"] == pytest.approx(100 / 110)
     s = W.build("x", "swimming", [{"distance": "100yd"}])["workoutSegments"][0]["workoutSteps"][0]     # no pool: keep the unit given
-    assert s["preferredEndConditionUnit"] == YD and s["endConditionValue"] == 91.44
+    assert s["preferredEndConditionUnit"] == YD and s["endConditionValue"] == 91.441
     s = W.build("x", "swimming", [{"distance": "100yd", "target": {"pace_100m": ["2:00", "2:00"]}}], pool="25yd")
     assert s["workoutSegments"][0]["workoutSteps"][0]["targetValueOne"] == pytest.approx(100 / 120)
 
@@ -143,3 +143,20 @@ def test_imperial_targets_on_land():
 def test_swim_and_unit_rejects(sport, steps, pool, msg):
     with pytest.raises(W.WorkoutError, match=msg):
         W.build("x", sport, steps, pool=pool)
+
+
+def test_yard_distances_never_fall_short_of_a_whole_length():
+    """Seen in Garmin Connect: a 200 yd step stored as exactly 182.88 m was shown as 175 yd. Whatever precision the
+    conversion back to yards uses, the stored value must not land below the whole number of lengths, and must read back."""
+    import struct
+    f32 = lambda x: struct.unpack("f", struct.pack("f", x))[0]  # noqa: E731
+    for pool in (25, 33):
+        for n in range(1, 161):
+            yd = n * pool
+            w = W.build("x", "swimming", [{"distance": f"{yd}yd"}], pool=f"{pool}yd")
+            v = w["workoutSegments"][0]["workoutSteps"][0]["endConditionValue"]
+            for back in (v / 0.9144, f32(v) / f32(0.9144), f32(v) * f32(1.0936133), v * 100 / 91.44, f32(v) / 0.9144):
+                assert yd <= back < yd + 0.01, (yd, v, back)
+            assert int(back // pool) == n and W.describe(w)["steps"][0]["distance"] == f"{yd}yd"
+    w = W.build("x", "swimming", [{"distance": "400m"}], pool="25m")
+    assert w["workoutSegments"][0]["workoutSteps"][0]["endConditionValue"] == 400.0           # metres are stored exactly
