@@ -95,7 +95,8 @@ STORE_URL = "/devicesettings-service/device/{}"
 SPORTS = {0: "generic", 1: "running", 2: "cycling", 5: "swimming", 12: "cross_country_skiing", 15: "rowing"}
 SUBSPORTS = {0: "", 17: "lap_swimming", 18: "open_water"}
 VALUE_FIELDS = ("intValue", "longValue", "floatValue", "doubleValue", "booleanValue", "stringValues", "dateValue")
-HIDDEN = ("DerivedSettingId.", "StatefulenessSettingId.", "AlarmSettingId.", "DeviceSettingId.CONTROLS_MENU_LIST")
+HIDDEN = ("DerivedSettingId.", "StatefulenessSettingId.", "AlarmSettingId.", "DeviceSettingId.CONTROLS_MENU_LIST",
+          "UserSettingId.BIRTH_DATE", "UserSettingId.GENDER", "UserSettingId.FULL_NAME")       # identity, not settings
 POOL_UNITS = {"statute_us": ("yd", 91.44), "metric": ("m", 100.0)}        # the store holds pool lengths in centimetres
 
 
