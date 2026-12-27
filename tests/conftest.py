@@ -27,6 +27,22 @@ class FakeGarmin:
         self.hr = [{"sport": "DEFAULT", "trainingMethod": "HR_MAX", "maxHeartRateUsed": 175, "zone1Floor": 88, "zone2Floor": 105}]
         self.power = [{"sport": "CYCLING", "functionalThresholdPower": 218.0, "zone2Floor": 120.0},
                       {"sport": "RUNNING", "functionalThresholdPower": 402.0, "zone2Floor": 322.0}]
+        def sv(sid, field, value, **attrs):
+            base = dict.fromkeys(("intValue", "longValue", "floatValue", "doubleValue", "stringValues", "dateValue", "booleanValue"))
+            return {"class": ".SettingValue", "settingId": sid, **base, field: value, "updatedDate": "2026-12-09T04:06:47.0",
+                    "settingTypeAttributes": [{"id": k, "intValue": v, "longValue": None, "stringValue": None} for k, v in attrs.items()] or None}
+        self.store_doc = {"applicationKey": "fenix", "deviceId": 7, "settingValues": [
+            sv("SportSettingId.POOL_LENGTH", "floatValue", 2286.0, GARMIN_SPORT=5, GARMIN_SUBSPORT=17),
+            sv("SportSettingId.POOL_LENGTH_UNIT", "stringValues", ["statute_us"], GARMIN_SPORT=5, GARMIN_SUBSPORT=17),
+            sv("SportSettingId.AUTO_LAP_DISTANCE_IN_METERS", "floatValue", 8046.72, GARMIN_SPORT=2, GARMIN_SUBSPORT=29),
+            sv("SportSettingId.VIRTUAL_PACER_PACE", "intValue", 6706, GARMIN_SPORT=0, GARMIN_SUBSPORT=66),
+            sv("SportSettingId.VIRTUAL_PACER_PACE", "intValue", 2899, GARMIN_SPORT=1, GARMIN_SUBSPORT=59),
+            sv("DeviceSettingId.TEMPERATURE_UNIT", "stringValues", ["statute_us"]),
+            sv("UserSettingId.DAY_OF_WEEK_DAILY_SUGGESTED_WORKOUT_PREFERENCE", "intValue", 0, INDEX=0),
+            sv("UserSettingId.DAY_OF_WEEK_DAILY_SUGGESTED_WORKOUT_PREFERENCE", "intValue", 2, INDEX=5),
+            sv("UserSettingId.WEEKLY_TRAINING_REPORT_ENABLED", "booleanValue", True),
+            sv("DerivedSettingId.AGE", "intValue", 40),
+            sv("StatefulenessSettingId.DELETED", "intValue", None, GARMIN_SPORT=5, GARMIN_SUBSPORT=0, SETTING_ID=4702)]}
         self.steps = {"deviceGoal": 4670, "userGoal": 0, "userGoalCategory": "my-auto", "goalType": "STEPS"}
 
     def _rec(self, name, *a, **k):
@@ -109,6 +125,18 @@ class FakeGarmin:
     def update_heart_rate_zones(self, z): self._rec("update_heart_rate_zones", z); self.hr = copy.deepcopy(z)
     def get_power_zones(self): self._rec("get_power_zones"); return copy.deepcopy(self.power)
     def update_power_zones(self, z): self._rec("update_power_zones", z); self.power = copy.deepcopy(z)
+    def connectapi(self, path): self._rec("connectapi", path); return copy.deepcopy(self.store_doc)
+
+    @property
+    def client(self):
+        outer = self
+
+        class _C:
+            def put(self, kind, path, json=None):
+                outer._rec("put", kind, path, json)
+                outer.store_doc = copy.deepcopy(json)
+        return _C()
+
     def get_steps_goal(self): self._rec("get_steps_goal"); return dict(self.steps)
 
     def set_steps_goal(self, n):

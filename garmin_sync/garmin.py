@@ -65,6 +65,8 @@ class GarminClient:
                 if wait > 0:
                     time.sleep(wait)
                 try:
+                    if method == "put_json":            # (path, body): for endpoints the library has no method for
+                        return self._g.client.put("connectapi", args[0], json=args[1])
                     return getattr(self._g, method)(*args, **kwargs)
                 except GarminConnectAuthenticationError as e:
                     self._g = None                      # tokens may just have expired: reconnect once from the store

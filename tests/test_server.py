@@ -249,3 +249,42 @@ async def test_settings_read_and_write(cfg, client, store, fake):
         assert fake.steps["userGoalCategory"] == "my-auto"
         assert "must be" in (await call(http, token, "settings_update", area="steps_goal", changes={"steps": -5}))["error"]
         assert "unknown area" in (await call(http, token, "settings_update", area="faces", changes={"a": 1}))["error"]
+
+
+async def test_sport_and_preference_settings(cfg, client, store, fake):
+    """The per-device store, in the shapes a fenix returns: it is where the lap-swim pool size lives."""
+    async with serving(cfg, client, store) as http:
+        token = (await authorize(http))[0].json()["access_token"]
+        s = (await call(http, token, "settings", area="sport"))["sport"]
+        assert s["lap_swim_pool"] == "25yd" and len(s["values"]) == 5
+        assert {"setting": "POOL_LENGTH", "sport": 5, "subsport": 17, "sport_name": "swimming/lap_swimming", "value": 2286.0} in s["values"]
+        p = (await call(http, token, "settings", area="prefs"))["prefs"]["values"]
+        assert {"setting": "TEMPERATURE_UNIT", "value": "statute_us"} in p and len(p) == 4          # derived and deleted entries are left out
+        assert {"setting": "DAY_OF_WEEK_DAILY_SUGGESTED_WORKOUT_PREFERENCE", "index": 5, "value": 2} in p
+        assert set(await call(http, token, "settings")) == {"ok", "watch", "sport", "prefs", "user", "hr_zones", "power_zones", "steps_goal"}
+
+        r = await call(http, token, "settings_update", area="sport", changes={"pool": "50m"})
+        assert r["changed"] == {"POOL_LENGTH swimming/lap_swimming 5 17": [2286.0, 5000.0], "POOL_LENGTH_UNIT swimming/lap_swimming 5 17": ["statute_us", "metric"]}
+        kind, path, sent = next(c for c in fake.calls if c[0] == "put")[1]
+        assert path == "/devicesettings-service/device/7" and len(sent["settingValues"]) == 11      # the whole store goes back
+        assert (await call(http, token, "settings", area="sport"))["sport"]["lap_swim_pool"] == "50m"
+        await call(http, token, "settings_update", area="sport", changes={"pool": "25yd"})
+        assert fake.store_doc["settingValues"][0]["floatValue"] == 2286.0
+
+        r = await call(http, token, "settings_update", area="sport", changes={"setting": "virtual_pacer_pace", "sport": 1, "value": 2800})
+        assert r["changed"] == {"VIRTUAL_PACER_PACE running 1 59": [2899, 2800]}
+        r = await call(http, token, "settings_update", area="prefs", changes={"setting": "DAY_OF_WEEK_DAILY_SUGGESTED_WORKOUT_PREFERENCE", "index": 0, "value": 1})
+        assert list(r["changed"].values()) == [[0, 1]]
+        r = await call(http, token, "settings_update", area="prefs", changes={"setting": "TEMPERATURE_UNIT", "value": "metric"})
+        assert list(r["changed"].values()) == [["statute_us", "metric"]]
+
+        puts = len([c for c in fake.calls if c[0] == "put"])
+        for area, changes, msg in (("sport", {"setting": "VIRTUAL_PACER_PACE", "value": 1}, "exists 2 times"),
+                                   ("sport", {"setting": "DATA_SCREENS", "value": 1}, "no sport setting"),
+                                   ("sport", {"setting": "TEMPERATURE_UNIT", "value": "metric"}, "no sport setting"),
+                                   ("prefs", {"setting": "AGE", "value": 30}, "no prefs setting"),
+                                   ("prefs", {"setting": "WEEKLY_TRAINING_REPORT_ENABLED", "value": "yes"}, "same kind"),
+                                   ("sport", {"setting": "AUTO_LAP_DISTANCE_IN_METERS", "value": "far"}, "same kind"),
+                                   ("sport", {"pool": "3km"}, "bad pool"), ("sport", {"value": 1}, "changes must be")):
+            assert msg in (await call(http, token, "settings_update", area=area, changes=changes))["error"], changes
+        assert len([c for c in fake.calls if c[0] == "put"]) == puts                               # refused before any write

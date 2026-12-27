@@ -73,8 +73,10 @@ Write: `workout_create` (optionally scheduled on a date and pushed to the watch)
 Settings: `settings` reads what Garmin Connect holds for the watch and the athlete (alarms, heart-rate alerts,
 pulse-ox, time and date format, units, sleep times, heart-rate and power zones, step goal) and `settings_update`
 changes them, reporting what changed as read back from Garmin. Unknown setting names are refused, and watch changes
-arrive at the watch's next sync. Data screens, watch faces, activity profiles and sensors live only on the watch and
-are not reachable.
+arrive at the watch's next sync. Area `sport` holds the per-sport values Garmin keeps (the lap-swim pool size,
+auto-lap distance, virtual pacer) and `prefs` the device and training preferences. Data screens, watch faces, the rest
+of an activity profile and sensors exist only on the watch: Garmin Connect's servers hold none of them, so no tool can
+read or change them.
 
 ### Units
 

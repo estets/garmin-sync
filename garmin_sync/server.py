@@ -42,7 +42,8 @@ Dates are YYYY-MM-DD in the athlete's time zone; 'today', 'yesterday', '-7'
   it reaches the watch at its next sync with Garmin Connect. workout_push sends one to the watch right away instead.
 - settings() shows what Garmin Connect holds of the watch's and the athlete's settings (alarms, heart-rate alerts,
   formats, units, heart-rate and power zones, step goal); settings_update(area, changes) changes them. Ask the athlete
-  before changing a setting they did not ask for. Data screens, watch faces and activity profiles are not reachable.
+  before changing a setting they did not ask for. For swimming, Garmin holds the lap-swim pool size (area 'sport');
+  data screens, watch faces and the rest of an activity profile exist only on the watch and are not reachable.
 - Every result is compact JSON; on failure {ok:false,error}. If the error says Garmin is not connected, the owner has
   to run `garmin-sync login` on the server."""
 
@@ -202,6 +203,8 @@ class Service:
     async def _settings_raw(self, area: str, device_id: int = 0):
         if area == "watch":
             return await self.g.call("get_device_settings", await self._device(device_id))
+        if area in ("sport", "prefs"):
+            return await self.g.call("connectapi", WS.STORE_URL.format(await self._device(device_id)))
         if area == "user":
             return await self.g.call("get_user_profile")
         if area == "hr_zones":
@@ -216,7 +219,10 @@ class Service:
         out = {"ok": True}
         for a in ([area] if area else WS.AREAS):
             raw = await self._settings_raw(a, device_id)
-            out[a] = WS.watch_view(raw) if a == "watch" else WS.prune(raw.get("zones") if "zones" in a else raw)
+            if a in ("sport", "prefs"):
+                out[a] = WS.store_view(raw, a)
+            else:
+                out[a] = WS.watch_view(raw) if a == "watch" else WS.prune(raw.get("zones") if "zones" in a else raw)
         return out
 
     async def settings_update(self, area: str, changes: dict, device_id: int) -> dict:
@@ -224,6 +230,8 @@ class Service:
         if area == "watch":
             dev = await self._device(device_id)
             await self.g.call("update_device_settings", dev, WS.merge(before, changes, area))    # the whole object, as the app sends it
+        elif area in ("sport", "prefs"):                 # the whole store goes back with one value changed
+            await self.g.call("put_json", WS.STORE_URL.format(await self._device(device_id)), WS.store_set(before, changes, area))
         elif area == "user":
             merged = WS.merge(before, changes, area)
             await self.g.call("update_user_settings", {k: merged[k] for k in changes})
@@ -245,6 +253,8 @@ class Service:
         if "zones" in area:
             sport = str(changes["sport"])
             changed = WS.diff(WS.pick_sport(before["zones"], sport), WS.pick_sport(after["zones"], sport))
+        elif area in ("sport", "prefs"):
+            changed = WS.store_diff(before, after, area)
         else:
             changed = WS.diff(before, after)
         out = {"ok": True, "area": area, "changed": changed}
@@ -469,7 +479,11 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
         """Settings Garmin Connect holds for the watch and the athlete, without empty fields. area: 'watch' (alarms with
         time as HH:MM and alarmTime in minutes after midnight, heart-rate alerts and pulse-ox under activityTracking,
         time/date format, units, start of week, intensity-minute zones, controls menu), 'user' (weight in grams, height
-        in cm, units, sleep and wake time, ...), 'hr_zones', 'power_zones' (per sport), 'steps_goal'; empty = all.
+        in cm, units, sleep and wake time, ...), 'hr_zones', 'power_zones' (per sport), 'steps_goal', 'sport' (per-sport
+        values: lap_swim_pool such as '25yd', auto-lap distance in metres, virtual pacer; sport and subsport are FIT
+        numbers, 5/17 = lap swimming), 'prefs' (device and training preferences: units per quantity, suggested-workout
+        days, coaching targets, ...); empty = all. Data screens and watch faces are kept on the watch only: Garmin
+        Connect holds none of them, so they cannot be read or changed here.
         device_id defaults to the first watch on the account."""
         return await _safe(svc.settings(area, device_id), 90)
 
@@ -481,6 +495,9 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
         - user: e.g. {"userData": {"measurementSystem": "metric"}} or {"userSleep": {"sleepTime": 79200}}.
         - hr_zones / power_zones: one sport at a time, e.g. {"sport": "DEFAULT", "maxHeartRateUsed": 178, "zone2Floor": 107}.
         - steps_goal: {"steps": 8000}; {"steps": 0} returns to Garmin's automatic goal.
+        - sport: {"pool": "25yd"} sets the lap-swim pool size; any other value as {"setting": "AUTO_LAP_DISTANCE_IN_METERS",
+          "sport": 2, "subsport": 29, "value": 1609.34}. prefs: {"setting": "TEMPERATURE_UNIT", "value": "metric"}; add
+          "index" where settings() shows one. Only values that already exist can be changed, to a value of the same kind.
         Unknown setting names are refused. Watch settings reach the watch at its next sync."""
         return await _safe(svc.settings_update(area, changes, device_id), 90)
 
