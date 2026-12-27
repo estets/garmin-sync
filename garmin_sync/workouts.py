@@ -105,11 +105,20 @@ def pool_length(v) -> tuple[float, str] | None:
     return float(mt[1]), unit
 
 
-def swim_metres(m: float, unit: str) -> float:
-    """The metre value to store for a swim distance. Yard distances get 1 mm on top: Garmin Connect turns the
-    stored metres back into yards and rounds DOWN to whole pool lengths, so an exact 182.88 m (200 yd) can come out
-    a hair under 200 and show as 175 yd. A millimetre is far below one length, so nothing else changes."""
-    return round(m + 0.001, 3) if unit == "yd" else round(m, 2)
+def swim_value(m: float, unit: str) -> float:
+    """What Garmin wants as a swim step's distance: the number in the step's own unit, not metres. Checked in
+    Garmin Connect on a 25 yd pool: 200.0 with the yard unit shows as 200 yd, while 182.88 (the same in metres)
+    shows as 175 yd, because the app divides the number by the pool length as it stands."""
+    return round(m / TO_M[unit], 2)
+
+
+def swim_yards(val: float) -> float:
+    """Yards of a stored yard step. Workouts made before this was known hold metres (91.44 for 100 yd): a number
+    that is not whole itself but is a whole number of yards once converted is read as metres."""
+    yd = val / TO_M["yd"]
+    if abs(val - round(val)) > 0.005 and abs(yd - round(yd)) < 0.01:
+        return float(round(yd))
+    return val
 
 
 def fmt_len(metres_: float, unit: str) -> str:
@@ -253,7 +262,7 @@ class _Builder:
                     m = round(n) * one
                 else:
                     unit = given if given in UNITS else "m"
-                s["endConditionValue"] = swim_metres(m, unit)
+                s["endConditionValue"] = swim_value(m, unit)
                 s["preferredEndConditionUnit"] = dict(UNITS[unit])
             self.secs += m / DEFAULT_SPEED.get(self.sport, 2.8) * mult
         else:
@@ -328,7 +337,7 @@ def describe(w: dict) -> dict:
         cond, val = (s.get("endCondition") or {}).get("conditionTypeKey"), s.get("endConditionValue")
         unit = _unit_of(s.get("preferredEndConditionUnit"))
         if cond in ("time", "fixed.rest") and val: out["duration_s"] = int(val)
-        elif cond == "distance" and val and unit == "yd": out["distance"] = fmt_len(val, "yd")
+        elif cond == "distance" and val and unit == "yd": out["distance"] = fmt_len(swim_yards(val) * TO_M["yd"], "yd")
         elif cond == "distance" and val: out["distance_m"] = int(val)
         elif cond: out["until"] = cond
         for field in ("strokeType", "equipmentType"):
