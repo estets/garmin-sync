@@ -64,7 +64,7 @@ troubleshooting. If you are an AI assistant installing this for someone, follow 
 ### Tools
 
 Read: `status` · `daily` · `sleep` · `readiness` · `activities` · `activity` · `activity_stream` · `workouts` ·
-`workout_get` · `calendar` · `garmin_get` (any read-only `get_*` method of python-garminconnect: race predictions,
+`workout_get` · `exercises` · `calendar` · `garmin_get` (any read-only `get_*` method of python-garminconnect: race predictions,
 endurance score, body composition, gear, heart-rate day curve, ...) · `sync_now`
 
 Write: `workout_create` (optionally scheduled on a date and pushed to the watch) · `workout_schedule` ·
@@ -89,6 +89,10 @@ Workouts accept both systems: distances as `400m`, `1.5km`, `1mi`, `100yd`; targ
 swim, or `GARMIN_SYNC_POOL`), so the watch counts lengths and shows yards; distances must be whole pool lengths. Swim
 steps take `stroke`, `equipment`, `effort` and a `pace_100` target (per 100 of the pool's unit). `log_weight` takes
 `kg` or `lb`.
+
+Strength workouts use Garmin's own exercise fields: a step names the lift (`"exercise": "Dumbbell Row"`, any of the
+about 1,900 names in Garmin's catalogue; the `exercises` tool searches them), ends after `reps` and can carry a
+`weight` (`"30lb"`, `"15kg"`), so the workout card reads "Dumbbell Row, 12 reps, 30 lb" instead of a note.
 
 Dates are `YYYY-MM-DD` in the athlete's time zone (read from the Garmin account); `today`, `yesterday`, `-7`, `+3` work too.
 

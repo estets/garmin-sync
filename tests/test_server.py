@@ -288,3 +288,18 @@ async def test_sport_and_preference_settings(cfg, client, store, fake):
                                    ("sport", {"pool": "3km"}, "bad pool"), ("sport", {"value": 1}, "changes must be")):
             assert msg in (await call(http, token, "settings_update", area=area, changes=changes))["error"], changes
         assert len([c for c in fake.calls if c[0] == "put"]) == puts                               # refused before any write
+
+
+async def test_exercise_search_tool_and_strength_create(cfg, client, store, fake):
+    async with serving(cfg, client, store) as http:
+        token = (await authorize(http))[0].json()["access_token"]
+        r = await call(http, token, "exercises", query="goblet")
+        assert r["exercises"][0]["exercise"] == "Goblet Squat" and r["exercises"][0]["category"] == "SQUAT"
+        assert "no exercise name holds" in (await call(http, token, "exercises", query="zzzz"))["error"]
+        w = await call(http, token, "workout_create", name="Rows", sport="strength_training",
+                       steps=[{"repeat": 2, "steps": [{"exercise": "Dumbbell Row", "reps": 12, "weight": "30lb"}, {"type": "rest", "duration": "2:00"}]}])
+        assert w["ok"]
+        sent = fake.workouts[w["workout_id"]]["workoutSegments"][0]["workoutSteps"][0]["workoutSteps"][0]
+        assert sent["exerciseName"] == "DUMBBELL_ROW" and sent["weightValue"] == 30.0
+        bad = await call(http, token, "workout_create", name="x", sport="strength", steps=[{"exercise": "Dumbel Rows", "reps": 5}])
+        assert "unknown exercise" in bad["error"]

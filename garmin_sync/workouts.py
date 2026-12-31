@@ -39,6 +39,10 @@ STEP_ALIASES = {"run": "interval", "work": "interval", "main": "interval", "swim
                 "cool_down": "cooldown", "recover": "recovery"}
 DEFAULT_SPEED = {"running": 2.8, "cycling": 7.0, "swimming": 0.9}      # m/s, only to estimate the duration of distance steps
 MAX_STEPS = 200
+LIFTING = {"strength_training", "cardio_training", "hiit", "pilates", "yoga", "mobility"}     # sports whose steps name an exercise
+WEIGHT_UNITS = {"lb": {"unitId": 9, "unitKey": "pound", "factor": 453.59237}, "kg": {"unitId": 8, "unitKey": "kilogram", "factor": 1000.0}}
+SECS_PER_REP = 3
+STEP_FIELDS = {"type", "duration", "distance", "target", "note", "stroke", "equipment", "effort", "exercise", "reps", "weight"}
 # Garmin's unit records (unitId, unitKey, factor = centimetres per unit), as the Connect API returns them
 UNITS = {"m": {"unitId": 1, "unitKey": "meter", "factor": 100.0}, "yd": {"unitId": 230, "unitKey": "yard", "factor": 91.44}}
 TO_M = {"m": 1.0, "km": 1000.0, "mi": 1609.344, "yd": 0.9144}
@@ -189,6 +193,56 @@ def _pick(v, table: dict, aliases: dict, what: str) -> tuple[str, int]:
     return key, table[key]
 
 
+def _norm(name: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", str(name).lower()).split())
+
+
+def _catalog() -> tuple[dict, dict]:
+    """Garmin's exercise catalogue (shipped with python-garminconnect): by normalised name or key, and by (category, key)."""
+    global _CATALOG
+    if _CATALOG is None:
+        from garminconnect.exercises import EXERCISES
+        by_name: dict = {}
+        keys = (lambda e: (e["name"], e["display_name"]), lambda e: (f"{e['category']} {e['exercise']}",),
+                lambda e: (e["exercise"] or e["category"],))          # a plain name wins over another category's key
+        for pick in keys:
+            for e in EXERCISES:
+                for k in pick(e):
+                    by_name.setdefault(_norm(k), e)
+        _CATALOG = (by_name, {(e["category"], e["exercise"]): e for e in EXERCISES})
+    return _CATALOG
+
+
+_CATALOG = None
+
+
+def find_exercises(query: str, limit: int = 20) -> list[dict]:
+    """Catalogue entries whose name holds every word of the query, shortest names first."""
+    words = _norm(query).split()
+    hits = [e for e in _catalog()[1].values() if all(w in _norm(e["name"]) for w in words)]
+    hits.sort(key=lambda e: (len(e["name"]), e["name"]))
+    return [{"exercise": e["name"], "category": e["category"], "key": e["exercise"], "equipment": e.get("equipment") or None,
+             "muscles": e.get("primary_muscles") or None} for e in hits[:max(1, min(limit, 100))]]
+
+
+def exercise(name) -> dict:
+    """The catalogue entry for a name such as 'Dumbbell Row', 'dumbbell row', 'DUMBBELL_ROW' or 'ROW/DUMBBELL_ROW'."""
+    e = _catalog()[0].get(_norm(name))
+    if e is None:
+        last = (_norm(name).split() or [""])[-1]
+        near = [x["exercise"] for x in find_exercises(name, 8) or find_exercises(last, 8)]
+        raise WorkoutError(f"unknown exercise {name!r}; Garmin's names nearby: {', '.join(near) or 'none: search with exercises()'}")
+    return e
+
+
+def weight(v) -> tuple[float, str]:
+    """'30lb' | '30 lbs' | '15kg' -> (30.0, 'lb'). Garmin keeps the number in the unit given."""
+    mt = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(lb|lbs|pound|pounds|kg|kgs)\s*", str(v).lower())
+    if not mt or not 0 < float(mt[1]) <= 2000:
+        raise WorkoutError(f"bad weight {v!r}: use '30lb' or '15kg'")
+    return float(mt[1]), "kg" if mt[2].startswith("kg") else "lb"
+
+
 class _Builder:
     def __init__(self, sport: str, pool: tuple[float, str] | None = None):
         self.order, self.sport, self.secs, self.pool = 0, sport, 0.0, pool
@@ -221,12 +275,19 @@ class _Builder:
                 "workoutSteps": self.steps(it.get("steps"), mult * n, depth + 1)}
 
     def step(self, it: dict, mult: int) -> dict:
-        unknown = set(it) - {"type", "duration", "distance", "target", "note", "stroke", "equipment", "effort"}
+        unknown = set(it) - STEP_FIELDS
         if unknown:
             raise WorkoutError(f"unknown step field(s) {sorted(unknown)}")
         swim_only = sorted(k for k in ("stroke", "equipment", "effort") if it.get(k))
         if swim_only and not self.swim:
             raise WorkoutError(f"{', '.join(swim_only)} only apply to swimming workouts")
+        lift_only = sorted(k for k in ("exercise", "reps", "weight") if it.get(k) is not None)
+        if lift_only and self.sport not in LIFTING:
+            raise WorkoutError(f"{', '.join(lift_only)} only apply to strength-type workouts ({', '.join(sorted(LIFTING))})")
+        if "reps" in it and ("duration" in it or "distance" in it):
+            raise WorkoutError("a step ends after reps OR a duration OR a distance, not several")
+        if it.get("weight") is not None and not it.get("exercise"):
+            raise WorkoutError("weight needs the exercise it is for")
         kind = str(it.get("type", "interval")).lower()
         kind = STEP_ALIASES.get(kind, kind)
         if kind not in STEP_TYPES:
@@ -242,7 +303,14 @@ class _Builder:
         s = {"type": "ExecutableStepDTO", "stepOrder": self.order,
              "stepType": {"stepTypeId": sid, "stepTypeKey": kind, "displayOrder": sid}}
         unit = self.pool[1] if self.pool else "m"
-        if "duration" in it:
+        if "reps" in it:
+            n = it["reps"]
+            if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 999:
+                raise WorkoutError("reps must be a whole number from 1 to 999")
+            s |= {"endCondition": {"conditionTypeId": 10, "conditionTypeKey": "reps", "displayOrder": 10, "displayable": True},
+                  "endConditionValue": float(n)}
+            self.secs += n * SECS_PER_REP * mult
+        elif "duration" in it:
             sec = seconds(it["duration"])
             cond = (8, "fixed.rest") if resting else (2, "time")
             s |= {"endCondition": {"conditionTypeId": cond[0], "conditionTypeKey": cond[1], "displayOrder": cond[0],
@@ -279,6 +347,12 @@ class _Builder:
                 _, i = _pick(it["effort"], EFFORTS, {}, "effort")
                 s |= {"secondaryTargetType": {"workoutTargetTypeId": 18, "workoutTargetTypeKey": "swim.instruction",
                                               "displayOrder": 18}, "secondaryTargetValueOne": i}
+        if it.get("exercise"):
+            e = exercise(it["exercise"])
+            s |= {"category": e["category"], "exerciseName": e["exercise"]}
+            if it.get("weight") is not None:
+                n, u = weight(it["weight"])
+                s |= {"weightValue": n, "weightUnit": dict(WEIGHT_UNITS[u])}
         if it.get("note"):
             s["description"] = str(it["note"])[:512]
         return s
@@ -339,6 +413,7 @@ def describe(w: dict) -> dict:
         if cond in ("time", "fixed.rest") and val: out["duration_s"] = int(val)
         elif cond == "distance" and val and unit == "yd": out["distance"] = fmt_len(swim_yards(val) * TO_M["yd"], "yd")
         elif cond == "distance" and val: out["distance_m"] = int(val)
+        elif cond == "reps" and val: out["reps"] = int(val)
         elif cond: out["until"] = cond
         for field in ("strokeType", "equipmentType"):
             key = (s.get(field) or {}).get(field[:-4] + "TypeKey")
@@ -353,6 +428,12 @@ def describe(w: dict) -> dict:
         elif tk and tk != "no.target":
             out["target"] = {"kind": tk, **{k: s[k] for k in ("zoneNumber", "targetValueOne", "targetValueTwo")
                                             if s.get(k) is not None}}
+        if s.get("category"):
+            e = _catalog()[1].get((s["category"], s.get("exerciseName") or ""))
+            out["exercise"] = e["name"] if e else "/".join(x for x in (s["category"], s.get("exerciseName")) if x)
+            wu = {"pound": "lb", "kilogram": "kg"}.get((s.get("weightUnit") or {}).get("unitKey"))
+            if s.get("weightValue") and wu:                    # Garmin keeps grams: 30 lb comes back as 29.998
+                out["weight"] = f"{_num(round(s['weightValue'] * 2) / 2)}{wu}"
         if s.get("description"): out["note"] = s["description"]
         return {k: v for k, v in out.items() if v is not None}
     steps = [fmt(s) for seg in w.get("workoutSegments") or [] for s in seg.get("workoutSteps") or []]

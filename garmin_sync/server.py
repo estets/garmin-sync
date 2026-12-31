@@ -38,6 +38,8 @@ Dates are YYYY-MM-DD in the athlete's time zone; 'today', 'yesterday', '-7'
   workouts done, then activity()/activity_stream() for one session. sleep() and readiness() give one day in detail.
 - Anything else Garmin knows (race predictions, endurance score, body composition, gear, ...) is reachable through
   garmin_get(method, args), which calls any read-only get_* method of python-garminconnect.
+- Strength sessions: name each lift with a step's "exercise" (search exercises() for Garmin's name), with "reps" and
+  "weight", so the watch shows them and logs each set by name. Do not put the lift only in the note.
 - To put a session on the watch: workout_create(name, sport, steps, date=...) creates it and schedules it on that day;
   it reaches the watch at its next sync with Garmin Connect. workout_push sends one to the watch right away instead.
 - settings() shows what Garmin Connect holds of the watch's and the athlete's settings (alarms, heart-rate alerts,
@@ -433,6 +435,13 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
            {"repeat":6,"steps":[{"type":"interval","distance":"100yd","stroke":"free","target":{"pace_100":["2:10","2:05"]}},
                                 {"type":"rest","duration":"0:30"}]},
            {"type":"cooldown","distance":"100yd"}]
+        STRENGTH (strength_training, also cardio_training, hiit, yoga, pilates, mobility): a step can name the lift with
+        "exercise" (Garmin's own name, e.g. "Dumbbell Row", "Goblet Squat": find names with exercises()), end after "reps"
+        and carry a "weight" ("30lb" or "15kg"), so the watch shows the lift, reps and weight and the activity logs each
+        set under that exercise. Sets are a repeat with a timed rest, e.g.
+          [{"repeat":3,"steps":[{"exercise":"Dumbbell Row","reps":12,"weight":"30lb","note":"per side"},
+                                {"type":"rest","duration":"2:00"}]}]
+        An unknown exercise name is refused with the nearest names.
         Returns workout_id, the pool used (and the scheduled entry)."""
         return await _safe(svc.workout_create(name, sport, steps, description, date, push_to_watch, pool), 90)
 
@@ -475,6 +484,15 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
         """Rename an activity and/or set its description (notes) on Garmin Connect."""
         return await _safe(svc.activity_update(activity_id, name, description), 60)
 
+    async def exercises(query: str, limit: int = 20) -> str:
+        """Search Garmin's exercise catalogue (about 1,900 lifts and drills) by words in the name, e.g. 'dumbbell row',
+        'goblet', 'plank'. Returns the names to use as a strength step's "exercise", with category, equipment and
+        primary muscles."""
+        async def run():
+            hits = W.find_exercises(query, limit)
+            return {"ok": True, "exercises": hits} if hits else {"ok": False, "error": f"no exercise name holds {query!r}; try fewer words"}
+        return await _safe(run(), 30)
+
     async def settings(area: str = "", device_id: int = 0) -> str:
         """Settings Garmin Connect holds for the watch and the athlete, without empty fields. area: 'watch' (alarms with
         time as HH:MM and alarmTime in minutes after midnight, heart-rate alerts and pulse-ox under activityTracking,
@@ -510,7 +528,7 @@ def register_tools(mcp: FastMCP, svc: Service) -> None:
     for fn, ann in ((status, RO), (daily, RO), (sleep, RO), (readiness, RO), (activities, RO), (activity, RO),
                     (activity_stream, RO), (garmin_get, RO), (workouts, RO), (workout_get, RO), (calendar, RO),
                     (workout_create, RW), (workout_schedule, RW), (workout_unschedule, DEL), (workout_delete, DEL),
-                    (workout_push, RW), (log_weight, RW), (activity_update, RW), (sync_now, RO), (settings, RO),
+                    (workout_push, RW), (log_weight, RW), (activity_update, RW), (sync_now, RO), (exercises, RO), (settings, RO),
                     (settings_update, RW)):
         mcp.add_tool(fn, name=fn.__name__, annotations=ann, structured_output=False)
 
